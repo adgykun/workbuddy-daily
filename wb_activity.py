@@ -25,6 +25,9 @@ UA = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
 PROMPT = "你好，请只用一句话回答我。"
 FREE_MODELS_PATH = "/v2/enterprises/personal/models"
 RATE_LIMIT_PATH = "/v2/chat/rate-limit/progress"
+# 限免额度用完/查不到时兜底用这些模型发一条（单条消耗极小，不为省这点而放弃点亮）
+FALLBACK_MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "glm-5.2", "deepseek-v4-flash"]
+MAX_MODEL_TRIES = 2
 RISK_MARKERS = ("11140", "账号受限", "unapproved channel", "illegal api invocation")
 
 
@@ -227,17 +230,26 @@ def main():
 
     models = free_models(client)
     print("[activity] 限免可用模型：%s" % (", ".join("%s(%s%%)" % (m, r) for m, r in models) or "无"))
+    # 先排有免费额度的，再补兜底模型；哪怕免费额度用尽也只是发一条，消耗极小
+    candidates = [m for m, _ in models]
+    for m in FALLBACK_MODELS:
+        if m not in candidates:
+            candidates.append(m)
+    candidates = candidates[:MAX_MODEL_TRIES]
     if not models:
-        print("[activity] 没有可用的限免模型额度，跳过（不发付费对话）")
-        return 1
+        print("[activity] 限免额度暂时用尽/查不到，改用备用模型发一条（消耗极小）")
 
-    model = models[0][0]
-    result = send_one(client, model)
-    if result == "risk":
-        print("[activity] 命中风控/账号受限，立即结束本轮")
-        return 1
+    result = ""
+    for model in candidates:
+        result = send_one(client, model)
+        if result == "ok":
+            break
+        if result == "risk":
+            print("[activity] 命中风控/账号受限，立即结束本轮")
+            return 1
+        print("[activity] 模型 %s 未成功，换下一个模型（最多 %d 次）" % (model, MAX_MODEL_TRIES))
     if result != "ok":
-        print("[activity] 对话未成功（不自动换模型重试，避免叠加风控）")
+        print("[activity] 所有候选模型都未发出成功回复，请查看日志")
         return 1
 
     time.sleep(4)
