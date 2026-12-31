@@ -5,6 +5,7 @@ name: WorkBuddy 活跃地图点亮
 #   否则用官方网页会话发一条极短的免费模型对话，再回读热力图确认。
 # 采用 www.workbuddy.cn 的 /console/webchat/conversations 真会话链路，
 # 对话结束即 stop（失败 delete），避免占用账号活跃会话名额。
+# 若 accessToken 过期（401），先用 KV 里的 refreshToken 续期并写回 KV，再重试。
 on:
   schedule:
     - cron: '30 19 * * *'
@@ -33,19 +34,29 @@ jobs:
           PROMPT = "你好，请只用一句话回答我。"
 
           cf, acc, kv = os.environ["CF_API_TOKEN"], os.environ["CF_ACCOUNT_ID"], os.environ["CHECKIN_KV_ID"]
+          KV_API = "https://api.cloudflare.com/client/v4/accounts/%s/storage/kv/namespaces/%s" % (acc, kv)
 
           def kv_get(path):
-              req = urllib.request.Request(
-                  "https://api.cloudflare.com/client/v4/accounts/%s/storage/kv/namespaces/%s/%s" % (acc, kv, path),
-                  headers={"Authorization": "Bearer " + cf})
+              req = urllib.request.Request(KV_API + "/" + path, headers={"Authorization": "Bearer " + cf})
               return urllib.request.urlopen(req, timeout=30).read().decode()
+
+          def kv_put(key, text):
+              req = urllib.request.Request(
+                  KV_API + "/values/" + urllib.parse.quote(key, safe=""),
+                  data=text.encode("utf-8"), method="PUT",
+                  headers={"Authorization": "Bearer " + cf, "Content-Type": "text/plain; charset=utf-8"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return r.status
+
+          state = {}
 
           def load_cred():
               keys = json.loads(kv_get("keys?prefix=v1:acct:workbuddy:"))["result"]
               if not keys:
                   raise SystemExit("NO_ACCOUNT: KV 里没有 workbuddy 账号")
               name = keys[0]["name"]
-              rec = json.loads(kv_get("values/" + urllib.parse.quote(name, safe="")))
+              raw_text = kv_get("values/" + urllib.parse.quote(name, safe=""))
+              rec = json.loads(raw_text)
               cred = rec.get("cred") or {}
               raw = cred.get("accessToken") or ""
               if isinstance(raw, str) and raw.strip().startswith("{"):
@@ -53,22 +64,88 @@ jobs:
                   token = (obj.get("accessToken") or obj.get("token") or "").strip()
               else:
                   token = str(raw).strip()
+              rt = cred.get("refreshToken") or ""
+              if isinstance(rt, str) and rt.strip().startswith("{"):
+                  try:
+                      rto = json.loads(rt)
+                      rt = (rto.get("refreshToken") or rto.get("refresh_token") or rt).strip()
+                  except Exception:
+                      pass
               uid = name.rsplit(":", 1)[-1]
+              state.update({"name": name, "rec": rec, "token": token, "rt": str(rt).strip(), "uid": uid})
               if not token.startswith("eyJ"):
                   raise SystemExit("BAD_TOKEN: KV 中的 accessToken 不可用（加密或缺失）")
               return token, uid
 
-          token, uid = load_cred()
+          def http_json(method, url, headers, body=None, timeout=45):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode("utf-8", "ignore")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", "ignore") if e.fp else ""
+              except Exception as e:
+                  return -1, str(e)[:200]
+
+          def refresh_login():
+              """用 KV 中的 refreshToken 换新令牌并写回 KV；失败返回 False。"""
+              if not state.get("rt"):
+                  print("[activity] 无 refreshToken，无法自动续期")
+                  return False
+              st, raw = http_json(
+                  "POST", "https://copilot.tencent.com/v2/plugin/auth/token/refresh",
+                  {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "WorkBuddy",
+                   "X-Refresh-Token": state["rt"], "X-Auth-Refresh-Source": "plugin"}, {})
+              if not (200 <= st < 300):
+                  print("[activity] refreshToken 续期失败 HTTP %s %s" % (st, raw[:160]))
+                  return False
+              try:
+                  body = json.loads(raw)
+              except Exception:
+                  print("[activity] 续期响应无法解析")
+                  return False
+              at = body.get("access_token") or body.get("accessToken") or ((body.get("data") or {}).get("access_token"))
+              rt = body.get("refresh_token") or body.get("refreshToken") or ((body.get("data") or {}).get("refresh_token"))
+              if not isinstance(at, str) or not at.startswith("eyJ"):
+                  print("[activity] 续期响应未包含可用 access_token")
+                  return False
+              try:
+                  rec = state["rec"]
+                  cred = rec.setdefault("cred", {})
+                  old_at = cred.get("accessToken")
+                  if isinstance(old_at, str) and old_at.strip().startswith("{"):
+                      o = json.loads(old_at); o["accessToken"] = at; cred["accessToken"] = json.dumps(o, ensure_ascii=False)
+                  else:
+                      cred["accessToken"] = at
+                  if isinstance(rt, str) and rt.strip():
+                      old_rt = cred.get("refreshToken")
+                      if isinstance(old_rt, str) and old_rt.strip().startswith("{"):
+                          o = json.loads(old_rt); o["refreshToken"] = rt; cred["refreshToken"] = json.dumps(o, ensure_ascii=False)
+                      else:
+                          cred["refreshToken"] = rt
+                      state["rt"] = rt
+                  exp = body.get("expires_in") or ((body.get("data") or {}).get("expires_in"))
+                  if exp:
+                      cred["expiresAt"] = str(int(time.time()) + int(exp))
+                  rec["updatedAt"] = int(time.time())
+                  kv_put(state["name"], json.dumps(rec, ensure_ascii=False))
+                  state["token"] = at
+                  print("[activity] 已用 refreshToken 续期并写回 KV")
+                  return True
+              except Exception as e:
+                  print("[activity] 续期写回 KV 失败: %s" % str(e)[:160])
+                  return False
 
           def call(method, path, body=None, stream=False, timeout=45):
               headers = {
-                  "Authorization": "Bearer " + token,
+                  "Authorization": "Bearer " + state["token"],
                   "Accept": "text/event-stream" if stream else "application/json, text/plain, */*",
                   "Content-Type": "application/json",
                   "Origin": BASE,
                   "Referer": BASE + "/profile/growth-center",
                   "User-Agent": UA,
-                  "X-User-Id": uid,
+                  "X-User-Id": state["uid"],
               }
               data = json.dumps(body).encode() if body is not None else None
               req = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
@@ -82,6 +159,8 @@ jobs:
 
           def heat_score():
               st, raw = call("GET", "/v2/activity/growth/heatmap")
+              if st in (401, 403) and refresh_login():
+                  st, raw = call("GET", "/v2/activity/growth/heatmap")
               if not (200 <= st < 300):
                   return st, None, raw[:300]
               body = json.loads(raw)
@@ -171,6 +250,7 @@ jobs:
               cleanup(conv_id, ok)
               return ok
 
+          load_cred()
           st, score, note = heat_score()
           if st in (401, 403):
               print("[activity] LOGIN_EXPIRED: heatmap HTTP %s（登录态失效）" % st)
