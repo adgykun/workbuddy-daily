@@ -1,0 +1,45 @@
+name: probe-streak
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe growth raw
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CHECKIN_KV_ID: ${{ secrets.CHECKIN_KV_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.parse, urllib.error
+          cf, acc, kv = os.environ['CF_API_TOKEN'], os.environ['CF_ACCOUNT_ID'], os.environ['CHECKIN_KV_ID']
+          def cfget(p):
+              req = urllib.request.Request('https://api.cloudflare.com/client/v4/accounts/%s/storage/kv/namespaces/%s/%s' % (acc, kv, p), headers={'Authorization': 'Bearer ' + cf})
+              return urllib.request.urlopen(req, timeout=30).read().decode()
+          keys = json.loads(cfget('keys?prefix=v1:acct:workbuddy:'))['result']
+          rec = json.loads(cfget('values/' + urllib.parse.quote(keys[0]['name'], safe='')))
+          uid = keys[0]['name'].rsplit(':', 1)[-1]
+          cred = rec.get('cred') or {}
+          raw = cred.get('accessToken') or ''
+          if raw.strip().startswith('{'):
+              o = json.loads(raw); token = (o.get('accessToken') or o.get('token') or '').strip()
+          else: token = raw.strip()
+          H = {'Authorization': 'Bearer ' + token, 'X-User-Id': uid, 'X-Product': 'SaaS', 'User-Agent': 'WorkBuddy', 'Accept': 'application/json', 'Content-Type': 'application/json'}
+          def call(method, url, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method, headers=H)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r: return r.status, r.read().decode('utf-8','ignore')
+              except urllib.error.HTTPError as e: return e.code, e.read().decode('utf-8','ignore')
+              except Exception as e: return 'ERR', str(e)[:200]
+          for name, method, url in [
+              ('streak', 'GET', 'https://copilot.tencent.com/v2/activity/growth/streak'),
+              ('streak-status', 'GET', 'https://copilot.tencent.com/v2/activity/growth/status'),
+              ('quota', 'GET', 'https://copilot.tencent.com/v2/activity/growth/buddy/quota'),
+              ('tasks', 'GET', 'https://copilot.tencent.com/v2/activity/growth/tasks'),
+          ]:
+              st, t = call(method, url)
+              print('===', name, st)
+              print(t[:6000])
+          PY
