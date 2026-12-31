@@ -5,7 +5,7 @@ WorkBuddy 每日自动签到与成长中心任务（GitHub Actions 版，**不�
 ## 做什么
 
 - **每天 21:00**（北京时间）签到 + 成长中心：连签兑换、旅行、盲盒、抽奖、任务奖励
-- **每天 03:30** 检查活跃地图：未点亮时用一条极短免费模型对话点亮
+- **每天 00:20** 检查活跃地图：未点亮时用一条极短免费模型对话点亮；每次运行结果写入看板「自动点亮留痕」
 - **每 2 小时** 抓取限免模型每日额度并上报看板
 - **漏跑守卫**：超过 40 小时没有成功运行就推飞书
 
@@ -31,7 +31,7 @@ WorkBuddy 每日自动签到与成长中心任务（GitHub Actions 版，**不�
 |---|---|
 | `WB_CRED` | WorkBuddy 凭据 JSON：`{"accessToken":"eyJ...","refreshToken":"...","uid":"...","expiresAt":0}` |
 | `WB_ADMIN_TOKEN` | 有 `repo` 权限的 PAT，用于续期后回写 `WB_CRED` |
-| `CREDITS_DASHBOARD_TOKEN` | 读写 credits-dashboard 的 PAT（拉取 `report_credits.py`、写 `data.json`） |
+| `CREDITS_DASHBOARD_TOKEN` | 读写 credits-dashboard 的 PAT（拉取 `report_credits.py`、写 `data.json`、活跃地图运行留痕） |
 | `FEISHU_WEBHOOK` | 失败通知（可选） |
 | `HEALTHCHECKS_URL` | 心跳上报（可选） |
 

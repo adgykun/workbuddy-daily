@@ -1,14 +1,15 @@
 name: WorkBuddy 活跃地图点亮
 
-# 每天凌晨（北京时间 03:30）检查成长中心活跃地图：
+# 每天凌晨（北京时间 00:20）检查成长中心活跃地图：
 #   今日活跃分 > 2 说明已经点亮，直接跳过；
 #   否则用官方网页会话发一条极短的免费模型对话，再回读热力图确认。
 # 采用 www.workbuddy.cn 的 /console/webchat/conversations 真会话链路，
 # 对话结束即 stop（失败 delete），避免占用账号活跃会话名额。
 # 凭据来自 Secret WB_CRED；accessToken 过期时自动续期并写回 WB_CRED。
+# 每次运行结果会用 CREDITS_DASHBOARD_TOKEN 追加写入看板 data.json 的 wbActivity 留痕。
 on:
   schedule:
-    - cron: '30 19 * * *'
+    - cron: '20 16 * * *'
   workflow_dispatch:
 
 permissions:
@@ -40,6 +41,7 @@ jobs:
         env:
           WB_CRED: ${{ secrets.WB_CRED }}
           WB_ADMIN_TOKEN: ${{ secrets.WB_ADMIN_TOKEN }}
+          CREDITS_DASHBOARD_TOKEN: ${{ secrets.CREDITS_DASHBOARD_TOKEN }}
         run: python3 wb_activity.py
 
       - name: 失败通知

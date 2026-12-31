@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """WorkBuddy 活跃地图点亮（GitHub Secrets 版）。
 
-每天凌晨（北京时间 03:30）检查成长中心活跃地图：
+每天凌晨（北京时间 00:20）检查成长中心活跃地图：
   - 今日活跃分 > 2 → 已点亮，直接跳过
   - 否则读取模型目录：优先用还有免费额度的限免模型；免费额度用尽时按 credits 倍率
     （模型卡片上的 x0.xx）从低到高选付费模型，走 www.workbuddy.cn 的
     /console/webchat/conversations 真会话发一条极短对话，结束即 stop（失败 delete），
     再回读热力图确认
   - 最多试 2 个模型；遇到 11140（账号受限）立即停止，不重试
+  - 每次运行结果（成功/跳过/失败、运行前分数、模型、时间、Actions 日志链接）
+    都会追加写入看板 data.json 的 wbActivity，留痕方便事后核对
 凭据来自 Secret `WB_CRED`，401/403 由 wb_common 自动续期并写回。
 """
 
+import base64
 import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -252,19 +257,87 @@ def send_one(client, model):
     return "ok" if ok else "fail"
 
 
-def main():
+def now_bj():
+    return datetime.now(timezone(timedelta(hours=8)))
+
+
+def record_trace(trace):
+    """把本次运行留痕追加到看板 data.json 的 wbActivity（最新在前，最多 30 条）。"""
+    token = (os.environ.get("CREDITS_DASHBOARD_TOKEN") or "").strip()
+    if not token:
+        print("[activity] 未配置 CREDITS_DASHBOARD_TOKEN，跳过留痕")
+        return False
+    repo = os.environ.get("CREDITS_DASHBOARD_REPO", "adgykun/credits-dashboard")
+    url = "https://api.github.com/repos/%s/contents/data.json" % repo
+    hdr = {
+        "Authorization": "Bearer " + token,
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "workbuddy-activity",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url + "?ref=main", headers=hdr)
+            with urllib.request.urlopen(req, timeout=25) as r:
+                obj = json.loads(r.read().decode("utf-8"))
+            data = json.loads(base64.b64decode(obj["content"]).decode("utf-8"))
+            rows = data.get("wbActivity")
+            if not isinstance(rows, list):
+                rows = []
+            rows.insert(0, trace)
+            data["wbActivity"] = rows[:30]
+            data["wbActivityAt"] = trace.get("at")
+            body = json.dumps({
+                "message": "chore: activity trace %s" % (trace.get("status") or "?"),
+                "content": base64.b64encode(
+                    json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+                ).decode("ascii"),
+                "sha": obj["sha"],
+                "branch": "main",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                url, data=body, method="PUT",
+                headers={**hdr, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=25) as r:
+                r.read()
+            print("[activity] 已写入看板留痕：%s（运行前 %s 分 → 运行后 %s 分）" % (
+                trace.get("status"), trace.get("scoreBefore"), trace.get("scoreAfter")))
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 409 and attempt < 3:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            print("[activity] 写入留痕失败 HTTP %s（不影响主流程）" % e.code)
+            return False
+        except Exception as exc:
+            print("[activity] 写入留痕失败：%s（不影响主流程）" % str(exc)[:120])
+            return False
+    return False
+
+
+def run_once(trace):
     cred = ensure_cred()
     client = WBClient(cred=cred, base=BASE)
     st, score, note = heat_score(client)
     if st in (401, 403):
+        trace["status"] = "auth_error"
+        trace["note"] = "heatmap HTTP %s（登录态失效）" % st
         print("[activity] LOGIN_EXPIRED: heatmap HTTP %s（登录态失效）" % st)
         return 1
     if score is None:
+        trace["status"] = "error"
+        trace["note"] = "读取活跃分失败 HTTP %s %s" % (st, note[:80])
         print("[activity] 读取活跃分失败 HTTP %s %s" % (st, note))
         return 1
+    trace["scoreBefore"] = score
+    trace["scoreAfter"] = score
     days = streak_days(client)
+    trace["streakDays"] = days
     print("[activity] 今日活跃分 %s，活跃连登 %s 天" % (score, days))
     if score > 2:
+        trace["status"] = "skip"
+        trace["note"] = "运行前今日已点亮（可能已手动使用），跳过对话"
         print("[activity] 今日已点亮，跳过对话")
         return 0
 
@@ -277,16 +350,25 @@ def main():
     if not free:
         print("[activity] 限免额度暂时用尽/查不到，直接用低倍率模型发一条（消耗极小）")
 
+    tried = []
     result = ""
     for model in candidates:
+        tried.append(model)
+        trace["model"] = model
         result = send_one(client, model)
         if result == "ok":
             break
         if result == "risk":
+            trace["status"] = "risk"
+            trace["tried"] = tried
+            trace["note"] = "命中风控/账号受限，立即结束"
             print("[activity] 命中风控/账号受限，立即结束本轮")
             return 1
         print("[activity] 模型 %s 未成功，换下一个模型（最多 %d 次）" % (model, MAX_MODEL_TRIES))
+    trace["tried"] = tried
     if result != "ok":
+        trace["status"] = "fail"
+        trace["note"] = "候选模型都未成功回复"
         print("[activity] 所有候选模型都未发出成功回复，请查看日志")
         return 1
 
@@ -298,18 +380,56 @@ def main():
         if score2 is not None and score2 > 2:
             break
     days2 = streak_days(client)
+    trace["scoreAfter"] = score2
+    trace["streakDays"] = days2 if days2 is not None else trace.get("streakDays")
     print("[activity] 点亮后活跃分 %s，活跃连登 %s 天" % (score2, days2))
     if score2 is not None and score2 > 2:
+        trace["status"] = "lit"
+        trace["note"] = "自动发送短对话点亮成功"
         print("[activity] OK: 活跃地图已点亮")
         return 0
+    trace["status"] = "unconfirmed"
+    trace["note"] = "对话已成功发送，但 8 分钟内回读活跃分仍未超过 2"
     print("[activity] 对话已成功发送，但约 8 分钟内活跃分仍未更新（当前 %s），"
           "未确认点亮；请稍后在热力图/看板核对" % score2)
     return 1
 
 
-if __name__ == "__main__":
+def main():
+    now = now_bj()
+    trace = {
+        "at": now.isoformat(timespec="seconds"),
+        "date": now.strftime("%Y-%m-%d"),
+        "status": "error",
+        "scoreBefore": None,
+        "scoreAfter": None,
+        "streakDays": None,
+        "model": None,
+        "tried": [],
+        "note": "",
+    }
+    repo = os.environ.get("GITHUB_REPOSITORY") or ""
+    rid = os.environ.get("GITHUB_RUN_ID") or ""
+    if repo and rid:
+        trace["run"] = "https://github.com/%s/actions/runs/%s" % (repo, rid)
     try:
-        sys.exit(main())
+        code = run_once(trace)
     except WBAuthError as exc:
+        trace["status"] = "auth_error"
+        trace["note"] = str(exc)[:160]
         print("[activity] 凭据错误：%s" % exc, file=sys.stderr)
-        sys.exit(1)
+        code = 1
+    except Exception as exc:
+        trace["status"] = "error"
+        trace["note"] = ("异常：%s" % str(exc))[:160]
+        print("[activity] 运行异常：%s" % str(exc)[:200], file=sys.stderr)
+        code = 1
+    try:
+        record_trace(trace)
+    except Exception as exc:
+        print("[activity] 留痕异常（忽略）：%s" % str(exc)[:120])
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
