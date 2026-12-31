@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 # 与签到、限免额度共用：refreshToken 轮换，不能并发续期
 concurrency:
@@ -40,3 +41,16 @@ jobs:
           WB_CRED: ${{ secrets.WB_CRED }}
           WB_ADMIN_TOKEN: ${{ secrets.WB_ADMIN_TOKEN }}
         run: python3 wb_activity.py
+
+      - name: 失败通知
+        if: failure()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          BODY="仓库：${{ github.repository }}
+          流程：${{ github.workflow }}
+          时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
+          日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          bash notify-daily.sh "❌ WorkBuddy 活跃地图任务失败" "$BODY"

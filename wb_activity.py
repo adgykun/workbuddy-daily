@@ -30,6 +30,10 @@ RATE_LIMIT_PATH = "/v2/chat/rate-limit/progress"
 FALLBACK_MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-v4-flash", "glm-5.2"]
 MAX_MODEL_TRIES = 2
 RISK_MARKERS = ("11140", "账号受限", "unapproved channel", "illegal api invocation")
+# 活跃分不是实时刷新：实测发完对话 20 秒内仍是旧值，几分钟后才入账。
+# 发送成功后轮询回读，最多等约 8 分钟。
+POLL_ATTEMPTS = 16
+POLL_INTERVAL = 30
 
 
 def call(client, method, path, body=UNSET, stream=False, timeout=45):
@@ -286,14 +290,20 @@ def main():
         print("[activity] 所有候选模型都未发出成功回复，请查看日志")
         return 1
 
-    time.sleep(4)
-    st, score2, _ = heat_score(client)
+    # 对话已成功，但活跃分延迟入账；轮询热力图确认，避免误报失败。
+    score2 = score
+    for attempt in range(POLL_ATTEMPTS):
+        time.sleep(POLL_INTERVAL if attempt else 15)
+        st, score2, _ = heat_score(client)
+        if score2 is not None and score2 > 2:
+            break
     days2 = streak_days(client)
     print("[activity] 点亮后活跃分 %s，活跃连登 %s 天" % (score2, days2))
     if score2 is not None and score2 > 2:
         print("[activity] OK: 活跃地图已点亮")
         return 0
-    print("[activity] 仍未确认点亮（score=%s）" % score2)
+    print("[activity] 对话已成功发送，但约 8 分钟内活跃分仍未更新（当前 %s），"
+          "未确认点亮；请稍后在热力图/看板核对" % score2)
     return 1
 
 
