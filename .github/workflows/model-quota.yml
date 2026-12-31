@@ -9,16 +9,42 @@ on:
 permissions:
   contents: read
 
+# 与签到、活跃地图共用：refreshToken 轮换，不能并发续期
+concurrency:
+  group: workbuddy-account
+  cancel-in-progress: false
+
 jobs:
   quota:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: python3 -m pip install --quiet pynacl
+
+      - name: 检查并按需续期凭据
+        env:
+          WB_CRED: ${{ secrets.WB_CRED }}
+          WB_ADMIN_TOKEN: ${{ secrets.WB_ADMIN_TOKEN }}
+        run: python3 wb_common.py --ensure
+
+      - name: 导出最新凭据
+        env:
+          WB_CRED: ${{ secrets.WB_CRED }}
+          WB_ADMIN_TOKEN: ${{ secrets.WB_ADMIN_TOKEN }}
+        run: python3 wb_common.py --emit-env >> "$GITHUB_ENV"
+
       - name: 上报限免模型额度
         env:
           CREDITS_DASHBOARD_TOKEN: ${{ secrets.CREDITS_DASHBOARD_TOKEN }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CHECKIN_KV_ID: ${{ secrets.CHECKIN_KV_ID }}
         run: |
           curl -fsSL -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${{ secrets.CREDITS_DASHBOARD_TOKEN }}" \

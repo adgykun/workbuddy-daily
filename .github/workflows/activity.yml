@@ -5,7 +5,7 @@ name: WorkBuddy 活跃地图点亮
 #   否则用官方网页会话发一条极短的免费模型对话，再回读热力图确认。
 # 采用 www.workbuddy.cn 的 /console/webchat/conversations 真会话链路，
 # 对话结束即 stop（失败 delete），避免占用账号活跃会话名额。
-# 若 accessToken 过期（401），先用 KV 里的 refreshToken 续期并写回 KV，再重试。
+# 凭据来自 Secret WB_CRED；accessToken 过期时自动续期并写回 WB_CRED。
 on:
   schedule:
     - cron: '30 19 * * *'
@@ -14,270 +14,29 @@ on:
 permissions:
   contents: read
 
+# 与签到、限免额度共用：refreshToken 轮换，不能并发续期
+concurrency:
+  group: workbuddy-account
+  cancel-in-progress: false
+
 jobs:
   activity:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: python3 -m pip install --quiet pynacl
+
       - name: 点亮活跃地图
         env:
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CHECKIN_KV_ID: ${{ secrets.CHECKIN_KV_ID }}
-        run: |
-          python3 - <<'PY'
-          import os, json, time, uuid, urllib.request, urllib.parse, urllib.error
-          from datetime import datetime, timezone, timedelta
-
-          BASE = "https://www.workbuddy.cn"
-          UA = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
-          MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "glm-5.2", "deepseek-v4-flash"]
-          PROMPT = "你好，请只用一句话回答我。"
-
-          cf, acc, kv = os.environ["CF_API_TOKEN"], os.environ["CF_ACCOUNT_ID"], os.environ["CHECKIN_KV_ID"]
-          KV_API = "https://api.cloudflare.com/client/v4/accounts/%s/storage/kv/namespaces/%s" % (acc, kv)
-
-          def kv_get(path):
-              req = urllib.request.Request(KV_API + "/" + path, headers={"Authorization": "Bearer " + cf})
-              return urllib.request.urlopen(req, timeout=30).read().decode()
-
-          def kv_put(key, text):
-              req = urllib.request.Request(
-                  KV_API + "/values/" + urllib.parse.quote(key, safe=""),
-                  data=text.encode("utf-8"), method="PUT",
-                  headers={"Authorization": "Bearer " + cf, "Content-Type": "text/plain; charset=utf-8"})
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  return r.status
-
-          state = {}
-
-          def load_cred():
-              keys = json.loads(kv_get("keys?prefix=v1:acct:workbuddy:"))["result"]
-              if not keys:
-                  raise SystemExit("NO_ACCOUNT: KV 里没有 workbuddy 账号")
-              name = keys[0]["name"]
-              raw_text = kv_get("values/" + urllib.parse.quote(name, safe=""))
-              rec = json.loads(raw_text)
-              cred = rec.get("cred") or {}
-              raw = cred.get("accessToken") or ""
-              if isinstance(raw, str) and raw.strip().startswith("{"):
-                  obj = json.loads(raw)
-                  token = (obj.get("accessToken") or obj.get("token") or "").strip()
-              else:
-                  token = str(raw).strip()
-              rt = cred.get("refreshToken") or ""
-              if isinstance(rt, str) and rt.strip().startswith("{"):
-                  try:
-                      rto = json.loads(rt)
-                      rt = (rto.get("refreshToken") or rto.get("refresh_token") or rt).strip()
-                  except Exception:
-                      pass
-              uid = name.rsplit(":", 1)[-1]
-              state.update({"name": name, "rec": rec, "token": token, "rt": str(rt).strip(), "uid": uid})
-              if not token.startswith("eyJ"):
-                  raise SystemExit("BAD_TOKEN: KV 中的 accessToken 不可用（加密或缺失）")
-              return token, uid
-
-          def http_json(method, url, headers, body=None, timeout=45):
-              data = json.dumps(body).encode() if body is not None else None
-              req = urllib.request.Request(url, data=data, method=method, headers=headers)
-              try:
-                  with urllib.request.urlopen(req, timeout=timeout) as r:
-                      return r.status, r.read().decode("utf-8", "ignore")
-              except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode("utf-8", "ignore") if e.fp else ""
-              except Exception as e:
-                  return -1, str(e)[:200]
-
-          def refresh_login():
-              """用 KV 中的 refreshToken 换新令牌并写回 KV；失败返回 False。"""
-              if not state.get("rt"):
-                  print("[activity] 无 refreshToken，无法自动续期")
-                  return False
-              st, raw = http_json(
-                  "POST", "https://copilot.tencent.com/v2/plugin/auth/token/refresh",
-                  {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "WorkBuddy",
-                   "X-Refresh-Token": state["rt"], "X-Auth-Refresh-Source": "plugin"}, {})
-              if not (200 <= st < 300):
-                  print("[activity] refreshToken 续期失败 HTTP %s %s" % (st, raw[:160]))
-                  return False
-              try:
-                  body = json.loads(raw)
-              except Exception:
-                  print("[activity] 续期响应无法解析")
-                  return False
-              at = body.get("access_token") or body.get("accessToken") or ((body.get("data") or {}).get("access_token"))
-              rt = body.get("refresh_token") or body.get("refreshToken") or ((body.get("data") or {}).get("refresh_token"))
-              if not isinstance(at, str) or not at.startswith("eyJ"):
-                  print("[activity] 续期响应未包含可用 access_token")
-                  return False
-              try:
-                  rec = state["rec"]
-                  cred = rec.setdefault("cred", {})
-                  old_at = cred.get("accessToken")
-                  if isinstance(old_at, str) and old_at.strip().startswith("{"):
-                      o = json.loads(old_at); o["accessToken"] = at; cred["accessToken"] = json.dumps(o, ensure_ascii=False)
-                  else:
-                      cred["accessToken"] = at
-                  if isinstance(rt, str) and rt.strip():
-                      old_rt = cred.get("refreshToken")
-                      if isinstance(old_rt, str) and old_rt.strip().startswith("{"):
-                          o = json.loads(old_rt); o["refreshToken"] = rt; cred["refreshToken"] = json.dumps(o, ensure_ascii=False)
-                      else:
-                          cred["refreshToken"] = rt
-                      state["rt"] = rt
-                  exp = body.get("expires_in") or ((body.get("data") or {}).get("expires_in"))
-                  if exp:
-                      cred["expiresAt"] = str(int(time.time()) + int(exp))
-                  rec["updatedAt"] = int(time.time())
-                  kv_put(state["name"], json.dumps(rec, ensure_ascii=False))
-                  state["token"] = at
-                  print("[activity] 已用 refreshToken 续期并写回 KV")
-                  return True
-              except Exception as e:
-                  print("[activity] 续期写回 KV 失败: %s" % str(e)[:160])
-                  return False
-
-          def call(method, path, body=None, stream=False, timeout=45):
-              headers = {
-                  "Authorization": "Bearer " + state["token"],
-                  "Accept": "text/event-stream" if stream else "application/json, text/plain, */*",
-                  "Content-Type": "application/json",
-                  "Origin": BASE,
-                  "Referer": BASE + "/profile/growth-center",
-                  "User-Agent": UA,
-                  "X-User-Id": state["uid"],
-              }
-              data = json.dumps(body).encode() if body is not None else None
-              req = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
-              try:
-                  with urllib.request.urlopen(req, timeout=timeout) as r:
-                      return r.status, r.read().decode("utf-8", "ignore")
-              except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode("utf-8", "ignore") if e.fp else ""
-              except Exception as e:
-                  return -1, str(e)[:200]
-
-          def heat_score():
-              st, raw = call("GET", "/v2/activity/growth/heatmap")
-              if st in (401, 403) and refresh_login():
-                  st, raw = call("GET", "/v2/activity/growth/heatmap")
-              if not (200 <= st < 300):
-                  return st, None, raw[:300]
-              body = json.loads(raw)
-              data = body.get("data") or {}
-              today = data.get("today")
-              day = (today.get("date") if isinstance(today, dict) else str(today or ""))[:10]
-              if not day:
-                  day = (datetime.now(timezone(timedelta(hours=8)))).strftime("%Y-%m-%d")
-              for c in data.get("cells") or []:
-                  if isinstance(c, dict) and str(c.get("date") or "")[:10] == day:
-                      s = c.get("score")
-                      if isinstance(s, (int, float)):
-                          return st, int(s), ""
-              if isinstance(today, dict) and isinstance(today.get("score"), (int, float)):
-                  return st, int(today["score"]), ""
-              return st, 0, ""
-
-          def streak_days():
-              st, raw = call("GET", "/v2/activity/growth/streak")
-              if not (200 <= st < 300):
-                  return None
-              try:
-                  d = (json.loads(raw).get("data") or {})
-                  return (d.get("streak") or {}).get("days")
-              except Exception:
-                  return None
-
-          def cleanup(conv_id, ok):
-              if not conv_id:
-                  return
-              action = "stop" if ok else "delete"
-              st, _ = call("POST", "/console/webchat/conversations/%s/%s" % (urllib.parse.quote(conv_id, safe=""), action), {})
-              print("[activity] 会话收尾 %s -> HTTP %s" % (action, st))
-
-          def prune_active():
-              st, raw = call("GET", "/console/webchat/conversations?page=1&pageSize=50")
-              if not (200 <= st < 300):
-                  return
-              try:
-                  rows = ((json.loads(raw).get("data") or {}).get("conversations") or [])
-              except Exception:
-                  return
-              active = [x for x in rows if str(x.get("status") or "").lower() in ("working", "creating", "pending")]
-              active.sort(key=lambda x: str(x.get("createdAt") or ""))
-              for x in active[:max(0, len(active) - 8)]:
-                  call("POST", "/console/webchat/conversations/%s/stop" % urllib.parse.quote(str(x.get("id")), safe=""), {})
-              print("[activity] 清理旧活跃会话 %d 条（共 %d）" % (max(0, len(active) - 8), len(active)))
-
-          def send_one(model):
-              st, raw = call("POST", "/console/webchat/conversations", {"name": "activity-" + uuid.uuid4().hex[:8]})
-              if not (200 <= st < 300):
-                  print("[activity] 建会话失败 HTTP %s %s" % (st, raw[:200]))
-                  if st == 429 or "10105" in raw:
-                      prune_active()
-                  return False
-              try:
-                  conv_id = ((json.loads(raw).get("data") or {}).get("conversationId") or "")
-              except Exception:
-                  conv_id = ""
-              if not conv_id:
-                  print("[activity] 建会话未返回 conversationId: %s" % raw[:200])
-                  return False
-              payload = {"messages": [{"role": "user", "content": PROMPT}], "model": model,
-                         "stream": True, "conversationId": conv_id, "max_tokens": 64}
-              st, raw = call("POST", "/console/chat/completions", payload, stream=True, timeout=90)
-              reply = ""
-              if 200 <= st < 300:
-                  for line in raw.splitlines():
-                      line = line.strip()
-                      if not line.startswith("data:"):
-                          continue
-                      d = line[5:].strip()
-                      if d in ("[DONE]", "[完成]", "[✅完成]"):
-                          break
-                      try:
-                          j = json.loads(d)
-                          for c in j.get("choices", []):
-                              reply += ((c.get("delta") or {}).get("content") or "")
-                      except Exception:
-                          pass
-              elif st in (401, 403):
-                  print("[activity] 对话被拒 HTTP %s，停止" % st)
-              else:
-                  print("[activity] 对话失败 HTTP %s %s" % (st, raw[:180]))
-              ok = bool(reply.strip())
-              print("[activity] 模型 %s 回复 %d 字" % (model, len(reply.strip())))
-              cleanup(conv_id, ok)
-              return ok
-
-          load_cred()
-          st, score, note = heat_score()
-          if st in (401, 403):
-              print("[activity] LOGIN_EXPIRED: heatmap HTTP %s（登录态失效）" % st)
-              raise SystemExit(1)
-          if score is None:
-              print("[activity] 读取活跃分失败 HTTP %s %s" % (st, note))
-              raise SystemExit(1)
-          days = streak_days()
-          print("[activity] 今日活跃分 %s，活跃连登 %s 天" % (score, days))
-          if score > 2:
-              print("[activity] 今日已点亮，跳过对话")
-              raise SystemExit(0)
-
-          for model in MODELS:
-              if send_one(model):
-                  break
-          else:
-              print("[activity] 所有模型都没发出成功回复，请查看日志")
-              raise SystemExit(1)
-
-          time.sleep(4)
-          st, score2, note2 = heat_score()
-          days2 = streak_days()
-          print("[activity] 点亮后活跃分 %s，活跃连登 %s 天" % (score2, days2))
-          if score2 is not None and score2 > 2:
-              print("[activity] OK: 活跃地图已点亮")
-          else:
-              print("[activity] 仍未确认点亮（score=%s）" % score2)
-              raise SystemExit(1)
-          PY
+          WB_CRED: ${{ secrets.WB_CRED }}
+          WB_ADMIN_TOKEN: ${{ secrets.WB_ADMIN_TOKEN }}
+        run: python3 wb_activity.py
