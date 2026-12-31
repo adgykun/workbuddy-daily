@@ -5,7 +5,7 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: probe heatmap and redeem summary
+      - name: probe heatmap window
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -24,13 +24,14 @@ jobs:
           raw = cred.get('accessToken') or ''
           token = (json.loads(raw).get('accessToken') or json.loads(raw).get('token') or '').strip() if raw.strip().startswith('{') else raw.strip()
           H = {'Authorization': 'Bearer ' + token, 'X-User-Id': uid, 'X-Product': 'SaaS', 'User-Agent': 'WorkBuddy', 'Accept': 'application/json'}
-          def get(path):
-              req = urllib.request.Request('https://copilot.tencent.com/v2/activity/growth' + path, headers=H)
-              try:
-                  with urllib.request.urlopen(req, timeout=30) as r: return r.status, r.read().decode('utf-8','ignore')
-              except urllib.error.HTTPError as e: return e.code, e.read().decode('utf-8','ignore')
-          for p in ('/heatmap', '/redeem/summary'):
-              st, t = get(p)
-              print('===', p, st)
-              print(t[:3500])
+          req = urllib.request.Request('https://copilot.tencent.com/v2/activity/growth/heatmap', headers=H)
+          with urllib.request.urlopen(req, timeout=30) as r: body = json.loads(r.read().decode())
+          d = body.get('data') or {}
+          print('TOPKEYS', list(d.keys()))
+          print('TODAY', json.dumps(d.get('today'), ensure_ascii=False))
+          cells = [c for c in d.get('cells', []) if '2026-12-18' <= c.get('date','') <= '2026-12-31']
+          print('CELLS', json.dumps(cells, ensure_ascii=False))
+          for k, v in d.items():
+              if k not in ('cells', 'today'):
+                  print('EXTRA', k, json.dumps(v, ensure_ascii=False)[:600])
           PY
