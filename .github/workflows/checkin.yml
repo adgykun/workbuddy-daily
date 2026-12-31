@@ -108,3 +108,11 @@ jobs:
           时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
           日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           bash notify-daily.sh "❌ WorkBuddy 签到任务失败" "$BODY"
+
+      - name: Report credits expiry to dashboard
+        if: always()
+        env:
+          CREDITS_DASHBOARD_TOKEN: ${{ secrets.CREDITS_DASHBOARD_TOKEN }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/adgykun/credits-dashboard/main/report_credits.py -o /tmp/report_credits.py
+          python3 /tmp/report_credits.py --platform workbuddy-daily
