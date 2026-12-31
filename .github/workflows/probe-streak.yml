@@ -5,7 +5,7 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: probe growth endpoints
+      - name: probe checkin endpoint
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -25,16 +25,10 @@ jobs:
           if raw.strip().startswith('{'):
               o = json.loads(raw); token = (o.get('accessToken') or o.get('token') or '').strip()
           else: token = raw.strip()
-          H = {'Authorization': 'Bearer ' + token, 'X-User-Id': uid, 'X-Product': 'SaaS', 'User-Agent': 'WorkBuddy', 'Accept': 'application/json'}
-          print('REC keys:', list(rec.keys()), 'cred keys:', list(cred.keys()))
-          for k in rec:
-              if k != 'cred':
-                  print('  rec[%s]=' % k, json.dumps(rec[k], ensure_ascii=False)[:600])
+          H = {'Authorization': 'Bearer ' + token, 'X-User-Id': uid, 'X-Product': 'SaaS', 'User-Agent': 'WorkBuddy', 'Accept': 'application/json', 'Content-Type': 'application/json'}
           def call(method, url, body=None):
-              h = dict(H); data = None
-              if body is not None:
-                  data = json.dumps(body).encode(); h['Content-Type'] = 'application/json'
-              req = urllib.request.Request(url, data=data, method=method, headers=h)
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method, headers=H)
               try:
                   with urllib.request.urlopen(req, timeout=30) as r:
                       return r.status, r.read().decode('utf-8', 'ignore')
@@ -42,16 +36,14 @@ jobs:
                   return e.code, e.read().decode('utf-8', 'ignore')
               except Exception as e:
                   return 'ERR', str(e)[:200]
-          paths = [
-              ('www v2 status', 'https://www.workbuddy.cn/v2/billing/meter/checkin-activity-status'),
-              ('cn no-v2 status', 'https://copilot.tencent.com/billing/meter/checkin-activity-status'),
-              ('www no-v2 status', 'https://www.workbuddy.cn/billing/meter/checkin-activity-status'),
-              ('cn growth checkin-status', 'https://copilot.tencent.com/v2/activity/growth/checkin-status'),
-              ('cn growth streak?days', 'https://copilot.tencent.com/v2/activity/growth/streak?include_days=1'),
-              ('cn growth lottery chances', 'https://copilot.tencent.com/v2/activity/growth/lottery/chances'),
+          urls = [
+              ('GET daily-checkin', 'GET', 'https://copilot.tencent.com/v2/billing/meter/daily-checkin', None),
+              ('POST daily-checkin', 'POST', 'https://copilot.tencent.com/v2/billing/meter/daily-checkin', {}),
+              ('GET growth/streak/checkin', 'GET', 'https://copilot.tencent.com/v2/activity/growth/streak/checkin', None),
+              ('GET growth/checkin', 'GET', 'https://copilot.tencent.com/v2/activity/growth/checkin', None),
           ]
-          for name, url in paths:
-              st, t = call('GET', url)
+          for name, method, url, body in urls:
+              st, t = call(method, url, body)
               print('===', name, st, len(t))
-              print(t[:1200])
+              print(t[:1000])
           PY
