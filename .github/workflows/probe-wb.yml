@@ -28,54 +28,41 @@ jobs:
           else:
               token=raw.strip()
           H={'Authorization':'Bearer '+token,'X-User-Id':uid,'X-Product':'SaaS',
-             'User-Agent':'WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0',
-             'X-Device-Id':'a7812329-3126-4bb6-8e4a-d2820134a3f7','X-Client-Version':'5.8.3','X-Platform':'win32','Accept':'application/json'}
-          def call(method,url,body=None):
-              h=dict(H); data=None
-              if body is not None: data=json.dumps(body).encode(); h['Content-Type']='application/json'
-              req=urllib.request.Request(url,data=data,method=method,headers=h)
+             'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36',
+             'X-Device-Id':uid,'X-Client-Version':'5.8.3','X-Platform':'win32','Accept':'application/json'}
+          def call(method,url,body=None,h=None):
+              hh=dict(h or H); data=None
+              if body is not None: data=json.dumps(body).encode(); hh['Content-Type']='application/json'
+              req=urllib.request.Request(url,data=data,method=method,headers=hh)
               try:
                   with urllib.request.urlopen(req,timeout=30) as r:
                       return r.status,r.read().decode('utf-8','ignore')
               except Exception as e:
                   return 'ERR',str(e)[:300]
-          st,t=call('GET','https://www.workbuddy.cn/v3/config')
-          print('=== v3/config',st,'len',len(t))
-          if st==200:
-              d=json.loads(t); data=d.get('data') or {}
-              print('data keys:',list(data.keys()))
-              models=data.get('models') or []
-              print('models count:',len(models))
-              if models:
-                  print('model[0] keys:',list(models[0].keys()))
-              for m in models:
-                  s=json.dumps(m,ensure_ascii=False).lower()
-                  if 'free' in s or '限免' in s or '促销' in s:
-                      print('FREEMODEL:',json.dumps(m,ensure_ascii=False)[:700])
-              print('promos:',json.dumps(data.get('promos'),ensure_ascii=False)[:2000])
-              print('modelTiers:',json.dumps(data.get('modelTiers'),ensure_ascii=False)[:600])
-          else:
-              print('err raw:',t[:400])
           st,t=call('GET','https://www.workbuddy.cn/v2/enterprises/personal/models')
-          print('=== personal/models',st,'len',len(t))
+          print('CATALOG status',st,'len',len(t))
+          free_ids=[]
           if st==200:
               d=json.loads(t); data=d.get('data') or {}
-              print('personal data keys:',list(data.keys()))
-              for k,v in data.items():
-                  if isinstance(v,list) and v:
-                      print('LIST',k,'count',len(v),'first keys',list(v[0].keys()) if isinstance(v[0],dict) else type(v[0]))
-                      s=json.dumps(v,ensure_ascii=False)
-                      idx=[i for i,x in enumerate(v) if isinstance(x,dict) and ('free' in json.dumps(x,ensure_ascii=False).lower() or '限免' in json.dumps(x,ensure_ascii=False))]
-                      for i in idx[:6]:
-                          print('  FREELIST',k,json.dumps(v[i],ensure_ascii=False)[:600])
-          st,t=call('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-summary',{})
-          print('=== summary',st)
-          if st==200:
-              for pk in (json.loads(t).get('data') or {}).get('Packages') or []:
-                  print(' PKG',pk.get('PackageCode'),'remain',pk.get('CycleRemainCapacity'),'total',pk.get('CycleTotalCapacity'),'count',pk.get('TotalCount'))
-          st,t=call('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-free-packages',{'PageNumber':1,'PageSize':100,'PackageCodes':['TCACA_code_001_PqouKr6QWV','TCACA_code_008_cfWoLwvjU4','TCACA_code_035_ArVxJcGDsm']})
-          print('=== free-packages',st)
-          if st==200:
-              for a in (json.loads(t).get('data') or {}).get('Accounts') or []:
-                  print(' FREE',a.get('PackageCode'),a.get('PackageName'),'size',a.get('CycleCapacitySize'),'rem',a.get('CycleCapacityRemain'),'used',a.get('CycleCapacityUsed'),'end',a.get('CycleEndTime'),'keys',list(a.keys())[:24])
+              pfc=data.get('productFeaturesConfig') or {}
+              print('pfc keys:',list(pfc.keys()))
+              cap=pfc.get('ModelRateLimitCap') or pfc.get('modelRateLimitCap')
+              print('RATELIMIT_CAP:',json.dumps(cap,ensure_ascii=False)[:4000])
+              if isinstance(cap,dict):
+                  for ln in cap.get('lines') or []:
+                      if ln.get('freeId'): free_ids.append(ln['freeId'])
+              for m in data.get('models') or []:
+                  mid=str(m.get('id') or '')
+                  if ('free' in mid.lower() or str(m.get('credits','')).startswith('x0.00')) and mid not in free_ids:
+                      free_ids.append(mid)
+          print('QUERY_IDS:',free_ids)
+          if free_ids:
+              st2,t2=call('POST','https://www.workbuddy.cn/v2/chat/rate-limit/progress',{'models':free_ids[:20]})
+              print('PROGRESS status',st2,'len',len(t2))
+              print('PROGRESS body:',t2[:4000])
+              # 无 X-User-Id 等头的对照
+              H2={'Authorization':'Bearer '+token,'Accept':'application/json',
+                  'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36'}
+              st3,t3=call('POST','https://www.workbuddy.cn/v2/chat/rate-limit/progress',{'models':free_ids[:20]},h=H2)
+              print('PROGRESS_MIN status',st3,'len',len(t3),'body:',t3[:1200])
           PYDEF
