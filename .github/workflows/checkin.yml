@@ -113,6 +113,9 @@ jobs:
         if: always()
         env:
           CREDITS_DASHBOARD_TOKEN: ${{ secrets.CREDITS_DASHBOARD_TOKEN }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CHECKIN_KV_ID: ${{ secrets.CHECKIN_KV_ID }}
         run: |
           curl -fsSL -H "Accept: application/vnd.github+json" https://api.github.com/repos/adgykun/credits-dashboard/contents/report_credits.py | python3 -c "import sys,json,base64;open('/tmp/report_credits.py','wb').write(base64.b64decode(json.load(sys.stdin)['content']))"
           python3 /tmp/report_credits.py --platform workbuddy-daily
