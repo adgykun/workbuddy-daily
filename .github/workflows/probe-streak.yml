@@ -5,7 +5,7 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: probe heatmap window
+      - name: probe chat completions
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -23,15 +23,23 @@ jobs:
           cred = rec.get('cred') or {}
           raw = cred.get('accessToken') or ''
           token = (json.loads(raw).get('accessToken') or json.loads(raw).get('token') or '').strip() if raw.strip().startswith('{') else raw.strip()
-          H = {'Authorization': 'Bearer ' + token, 'X-User-Id': uid, 'X-Product': 'SaaS', 'User-Agent': 'WorkBuddy', 'Accept': 'application/json'}
-          req = urllib.request.Request('https://copilot.tencent.com/v2/activity/growth/heatmap', headers=H)
-          with urllib.request.urlopen(req, timeout=30) as r: body = json.loads(r.read().decode())
-          d = body.get('data') or {}
-          print('TOPKEYS', list(d.keys()))
-          print('TODAY', json.dumps(d.get('today'), ensure_ascii=False))
-          cells = [c for c in d.get('cells', []) if '2026-12-18' <= c.get('date','') <= '2026-12-31']
-          print('CELLS', json.dumps(cells, ensure_ascii=False))
-          for k, v in d.items():
-              if k not in ('cells', 'today'):
-                  print('EXTRA', k, json.dumps(v, ensure_ascii=False)[:600])
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          targets=[('www.codebuddy.cn','https://www.codebuddy.cn/v2/chat/completions'),('copilot.tencent.com','https://copilot.tencent.com/v2/chat/completions')]
+          payload={'model':'deepseek-v4-flash','stream':True,'max_tokens':64,'messages':[{'role':'user','content':'你好，请只用一句话回答我。'}]}
+          for origin,url in targets:
+              H={'Authorization':'Bearer '+token,'Accept':'application/json, text/plain, */*','Content-Type':'application/json','User-Agent':UA,'Origin':'https://'+origin,'Referer':'https://'+origin+'/','X-User-Id':uid}
+              req=urllib.request.Request(url,data=json.dumps(payload).encode(),method='POST',headers=H)
+              try:
+                  with urllib.request.urlopen(req,timeout=45) as r:
+                      raw=r.read().decode('utf-8','ignore')
+                      print('=== chat',origin,r.status,len(raw),'preview',raw[:300].replace('\n',' '))
+              except urllib.error.HTTPError as e:
+                  print('=== chat',origin,e.code,e.read().decode('utf-8','ignore')[:300])
+              except Exception as e:
+                  print('=== chat',origin,'ERR',str(e)[:200])
+          H2={'Authorization':'Bearer '+token,'X-User-Id':uid,'X-Product':'SaaS','User-Agent':'WorkBuddy','Accept':'application/json'}
+          req=urllib.request.Request('https://copilot.tencent.com/v2/activity/growth/heatmap',headers=H2)
+          with urllib.request.urlopen(req,timeout=30) as r:
+              d=json.loads(r.read().decode())['data']
+              print('HEAT today',json.dumps(d.get('today'),ensure_ascii=False))
           PY
