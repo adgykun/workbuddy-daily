@@ -1,0 +1,76 @@
+name: probe-wb
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CHECKIN_KV_ID: ${{ secrets.CHECKIN_KV_ID }}
+        run: |
+          python3 - <<'PYDEF'
+          import os,json,urllib.request,urllib.parse
+          cf=os.environ['CF_API_TOKEN']; acc=os.environ['CF_ACCOUNT_ID']; kv=os.environ['CHECKIN_KV_ID']
+          def cfget(p):
+              req=urllib.request.Request('https://api.cloudflare.com/client/v4/accounts/%s/storage/kv/namespaces/%s/%s'%(acc,kv,p),
+                headers={'Authorization':'Bearer '+cf})
+              return urllib.request.urlopen(req,timeout=30).read().decode()
+          keys=json.loads(cfget('keys?prefix=v1:acct:workbuddy:'))['result']
+          print('kv keys',len(keys))
+          rec=json.loads(cfget('values/'+urllib.parse.quote(keys[0]['name'],safe='')))
+          uid=keys[0]['name'].rsplit(':',1)[-1]
+          cred=rec.get('cred') or {}
+          raw=cred.get('accessToken') or ''
+          if raw.strip().startswith('{'):
+              o=json.loads(raw); token=(o.get('accessToken') or o.get('token') or '').strip()
+          else:
+              token=raw.strip()
+          print('uid',uid,'token ok',token.startswith('eyJ'),'len',len(token))
+          H={'Authorization':'Bearer '+token,'X-User-Id':uid,'X-Product':'SaaS','User-Agent':'WorkBuddy','Accept':'application/json'}
+          def call(method,url,body=None,extra=None):
+              h=dict(H); h.update(extra or {})
+              data=None
+              if body is not None: data=json.dumps(body).encode(); h['Content-Type']='application/json'
+              req=urllib.request.Request(url,data=data,method=method,headers=h)
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      return r.status,r.read().decode('utf-8','ignore')
+              except Exception as e:
+                  return 'ERR',str(e)[:300]
+          st,t=call('GET','https://www.workbuddy.cn/v3/config')
+          print('=== v3/config',st,'len',len(t))
+          try:
+              d=json.loads(t); data=d.get('data') or {}
+              models=data.get('models')
+              print('models type',type(models).__name__,'count',len(models) if isinstance(models,list) else None)
+              promos=data.get('promos')
+              print('promos:',json.dumps(promos,ensure_ascii=False)[:1500])
+              if isinstance(models,list) and models:
+                  print('model keys:',list(models[0].keys()))
+                  for m in models:
+                      s=json.dumps(m,ensure_ascii=False)
+                      if 'free' in s.lower() or '限免' in s:
+                          print('FREEMODEL:',s[:900])
+              else:
+                  print('data keys:',list(data.keys()))
+                  print('raw:',t[:1200])
+          except Exception as e:
+              print('parse err',e,'raw:',t[:1200])
+          for method,url,body,label in [
+            ('GET','https://www.workbuddy.cn/v2/enterprises/personal/models',None,'personal/models'),
+            ('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-summary',{},'summary'),
+            ('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-free-packages',{'PageNumber':1,'PageSize':100,'PackageCodes':['TCACA_code_001_PqouKr6QWV','TCACA_code_008_cfWoLwvjU4','TCACA_code_035_ArVxJcGDsm']},'free-packages'),
+            ('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-paid-packages',{'PageNumber':1,'PageSize':100,'PackageCodes':['TCACA_code_001_PqouKr6QWV','TCACA_code_008_cfWoLwvjU4','TCACA_code_035_ArVxJcGDsm']},'paid-packages'),
+          ]:
+              st,t=call(method,url,body)
+              print('===',label,st,'len',len(t))
+              print(t[:1800])
+          for path in ['/billing/meter/get-model-free-quota','/billing/meter/get-model-quota','/v2/billing/meter/model-free-quota','/billing/meter/get-model-list','/billing/meter/get-user-model-quota']:
+              for method in ('POST','GET'):
+                  st,t=call(method,'https://www.workbuddy.cn'+path,{} if method=='POST' else None)
+                  print('probe',method,path,st,t[:180])
+                  if st==200 and t and '"code":0' in t.replace(' ',''): break
+          PYDEF
