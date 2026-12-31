@@ -19,7 +19,6 @@ jobs:
                 headers={'Authorization':'Bearer '+cf})
               return urllib.request.urlopen(req,timeout=30).read().decode()
           keys=json.loads(cfget('keys?prefix=v1:acct:workbuddy:'))['result']
-          print('kv keys',len(keys))
           rec=json.loads(cfget('values/'+urllib.parse.quote(keys[0]['name'],safe='')))
           uid=keys[0]['name'].rsplit(':',1)[-1]
           cred=rec.get('cred') or {}
@@ -28,11 +27,11 @@ jobs:
               o=json.loads(raw); token=(o.get('accessToken') or o.get('token') or '').strip()
           else:
               token=raw.strip()
-          print('uid',uid,'token ok',token.startswith('eyJ'),'len',len(token))
-          H={'Authorization':'Bearer '+token,'X-User-Id':uid,'X-Product':'SaaS','User-Agent':'WorkBuddy','Accept':'application/json'}
-          def call(method,url,body=None,extra=None):
-              h=dict(H); h.update(extra or {})
-              data=None
+          H={'Authorization':'Bearer '+token,'X-User-Id':uid,'X-Product':'SaaS',
+             'User-Agent':'WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0',
+             'X-Device-Id':'a7812329-3126-4bb6-8e4a-d2820134a3f7','X-Client-Version':'5.8.3','X-Platform':'win32','Accept':'application/json'}
+          def call(method,url,body=None):
+              h=dict(H); data=None
               if body is not None: data=json.dumps(body).encode(); h['Content-Type']='application/json'
               req=urllib.request.Request(url,data=data,method=method,headers=h)
               try:
@@ -42,35 +41,41 @@ jobs:
                   return 'ERR',str(e)[:300]
           st,t=call('GET','https://www.workbuddy.cn/v3/config')
           print('=== v3/config',st,'len',len(t))
-          try:
+          if st==200:
               d=json.loads(t); data=d.get('data') or {}
-              models=data.get('models')
-              print('models type',type(models).__name__,'count',len(models) if isinstance(models,list) else None)
-              promos=data.get('promos')
-              print('promos:',json.dumps(promos,ensure_ascii=False)[:1500])
-              if isinstance(models,list) and models:
-                  print('model keys:',list(models[0].keys()))
-                  for m in models:
-                      s=json.dumps(m,ensure_ascii=False)
-                      if 'free' in s.lower() or '限免' in s:
-                          print('FREEMODEL:',s[:900])
-              else:
-                  print('data keys:',list(data.keys()))
-                  print('raw:',t[:1200])
-          except Exception as e:
-              print('parse err',e,'raw:',t[:1200])
-          for method,url,body,label in [
-            ('GET','https://www.workbuddy.cn/v2/enterprises/personal/models',None,'personal/models'),
-            ('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-summary',{},'summary'),
-            ('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-free-packages',{'PageNumber':1,'PageSize':100,'PackageCodes':['TCACA_code_001_PqouKr6QWV','TCACA_code_008_cfWoLwvjU4','TCACA_code_035_ArVxJcGDsm']},'free-packages'),
-            ('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-paid-packages',{'PageNumber':1,'PageSize':100,'PackageCodes':['TCACA_code_001_PqouKr6QWV','TCACA_code_008_cfWoLwvjU4','TCACA_code_035_ArVxJcGDsm']},'paid-packages'),
-          ]:
-              st,t=call(method,url,body)
-              print('===',label,st,'len',len(t))
-              print(t[:1800])
-          for path in ['/billing/meter/get-model-free-quota','/billing/meter/get-model-quota','/v2/billing/meter/model-free-quota','/billing/meter/get-model-list','/billing/meter/get-user-model-quota']:
-              for method in ('POST','GET'):
-                  st,t=call(method,'https://www.workbuddy.cn'+path,{} if method=='POST' else None)
-                  print('probe',method,path,st,t[:180])
-                  if st==200 and t and '"code":0' in t.replace(' ',''): break
+              print('data keys:',list(data.keys()))
+              models=data.get('models') or []
+              print('models count:',len(models))
+              if models:
+                  print('model[0] keys:',list(models[0].keys()))
+              for m in models:
+                  s=json.dumps(m,ensure_ascii=False).lower()
+                  if 'free' in s or '限免' in s or '促销' in s:
+                      print('FREEMODEL:',json.dumps(m,ensure_ascii=False)[:700])
+              print('promos:',json.dumps(data.get('promos'),ensure_ascii=False)[:2000])
+              print('modelTiers:',json.dumps(data.get('modelTiers'),ensure_ascii=False)[:600])
+          else:
+              print('err raw:',t[:400])
+          st,t=call('GET','https://www.workbuddy.cn/v2/enterprises/personal/models')
+          print('=== personal/models',st,'len',len(t))
+          if st==200:
+              d=json.loads(t); data=d.get('data') or {}
+              print('personal data keys:',list(data.keys()))
+              for k,v in data.items():
+                  if isinstance(v,list) and v:
+                      print('LIST',k,'count',len(v),'first keys',list(v[0].keys()) if isinstance(v[0],dict) else type(v[0]))
+                      s=json.dumps(v,ensure_ascii=False)
+                      idx=[i for i,x in enumerate(v) if isinstance(x,dict) and ('free' in json.dumps(x,ensure_ascii=False).lower() or '限免' in json.dumps(x,ensure_ascii=False))]
+                      for i in idx[:6]:
+                          print('  FREELIST',k,json.dumps(v[i],ensure_ascii=False)[:600])
+          st,t=call('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-summary',{})
+          print('=== summary',st)
+          if st==200:
+              for pk in (json.loads(t).get('data') or {}).get('Packages') or []:
+                  print(' PKG',pk.get('PackageCode'),'remain',pk.get('CycleRemainCapacity'),'total',pk.get('CycleTotalCapacity'),'count',pk.get('TotalCount'))
+          st,t=call('POST','https://www.workbuddy.cn/billing/meter/get-user-resource-free-packages',{'PageNumber':1,'PageSize':100,'PackageCodes':['TCACA_code_001_PqouKr6QWV','TCACA_code_008_cfWoLwvjU4','TCACA_code_035_ArVxJcGDsm']})
+          print('=== free-packages',st)
+          if st==200:
+              for a in (json.loads(t).get('data') or {}).get('Accounts') or []:
+                  print(' FREE',a.get('PackageCode'),a.get('PackageName'),'size',a.get('CycleCapacitySize'),'rem',a.get('CycleCapacityRemain'),'used',a.get('CycleCapacityUsed'),'end',a.get('CycleEndTime'),'keys',list(a.keys())[:24])
           PYDEF
