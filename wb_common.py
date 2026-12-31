@@ -263,6 +263,18 @@ def ensure_cred(force=False):
     return cred
 
 
+def _should_refresh(status, text):
+    """401 一律续期；403 只有非风控/非渠道拒绝类才续期。"""
+    if status == 401:
+        return True
+    if status != 403:
+        return False
+    low = (text or "").lower()
+    if any(k in low for k in ("11140", "unapproved channel", "illegal api invocation", "账号受限")):
+        return False
+    return True
+
+
 class WBClient:
     """带自动续期重试的 WorkBuddy API 客户端。"""
 
@@ -287,7 +299,7 @@ class WBClient:
                 h.update(headers)
             data = None if body is UNSET else json.dumps(body).encode("utf-8")
             status, text = _http(method, url, h, data=data, timeout=timeout)
-            if status in (401, 403) and allow_refresh and not tried_refresh:
+            if allow_refresh and not tried_refresh and _should_refresh(status, text):
                 tried_refresh = True
                 new = refresh_cred(self.cred)
                 save_cred(new)

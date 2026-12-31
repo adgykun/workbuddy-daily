@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""WorkBuddy 活跃地图点亮（无 Cloudflare KV 版）。
+"""WorkBuddy 活跃地图点亮（GitHub Secrets 版）。
 
-每天 03:30（北京时间）检查成长中心活跃地图：
+每天凌晨（北京时间 03:30）检查成长中心活跃地图：
   - 今日活跃分 > 2 → 已点亮，直接跳过
-  - 否则走 www.workbuddy.cn 的 /console/webchat/conversations 真会话发一条
-    极短免费模型对话，结束即 stop（失败 delete），再回读热力图确认
+  - 否则查询限免模型剩余额度，只挑「免费且还有次数」的模型，走
+    www.workbuddy.cn 的 /console/webchat/conversations 真会话发一条极短对话，
+    结束即 stop（失败 delete），再回读热力图确认
+  - 只发一条、只试一个模型；遇到 11140（账号受限）立即停止，不重试
 凭据来自 Secret `WB_CRED`，401/403 由 wb_common 自动续期并写回。
 """
 
@@ -16,12 +18,14 @@ import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from wb_common import WBClient, WBAuthError, UNSET, dig, ensure_cred
+from wb_common import WBClient, WBAuthError, UNSET, ensure_cred
 
 BASE = os.environ.get("WB_WEB_BASE", "https://www.workbuddy.cn").rstrip("/")
 UA = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
-MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "glm-5.2", "deepseek-v4-flash"]
 PROMPT = "你好，请只用一句话回答我。"
+FREE_MODELS_PATH = "/v2/enterprises/personal/models"
+RATE_LIMIT_PATH = "/v2/chat/rate-limit/progress"
+RISK_MARKERS = ("11140", "账号受限", "unapproved channel", "illegal api invocation")
 
 
 def call(client, method, path, body=UNSET, stream=False, timeout=45):
@@ -34,12 +38,9 @@ def call(client, method, path, body=UNSET, stream=False, timeout=45):
     return client.call(method, path, body=body, headers=headers, timeout=timeout, base=BASE)
 
 
-def http_json(client, method, path, body=UNSET, headers=None, timeout=45):
-    st, text = call(client, method, path, body=body, headers=headers, timeout=timeout)
-    try:
-        return st, (json.loads(text) if text else None)
-    except Exception:
-        return st, None
+def is_risk(text):
+    low = (text or "").lower()
+    return any(m.lower() in low for m in RISK_MARKERS)
 
 
 def heat_score(client):
@@ -76,48 +77,107 @@ def streak_days(client):
         return None
 
 
+def free_models(client):
+    """限免模型排序：返回 [(model_id, remain_percent)]，只含仍有免费额度的模型。
+
+    目录里的 freeId 才是免费额度对应的模型；progress 的 percent 是已用百分比。
+    status=exhausted / pending_auth 或 percent>=100 的不返回；
+    没有任何额度记录（status 未知）的模型也不返回，避免打到付费模型扣积分。
+    """
+    st, raw = call(client, "GET", FREE_MODELS_PATH)
+    if not (200 <= st < 300):
+        print("[activity] 读取模型目录失败 HTTP %s %s" % (st, raw[:160]))
+        return []
+    try:
+        data = json.loads(raw).get("data") or {}
+        pfc = data.get("productFeaturesConfig") or {}
+        cap = pfc.get("ModelRateLimitCap") or pfc.get("modelRateLimitCap") or {}
+        ids = [str(x.get("freeId")) for x in (cap.get("lines") or [])
+               if isinstance(x, dict) and x.get("freeId")]
+    except Exception:
+        ids = []
+    if not ids:
+        return []
+    st, raw = call(client, "POST", RATE_LIMIT_PATH, {"models": ids})
+    if not (200 <= st < 300):
+        print("[activity] 读取限免额度失败 HTTP %s %s" % (st, raw[:160]))
+        return []
+    try:
+        rows = (json.loads(raw).get("data") or {}).get("models") or []
+    except Exception:
+        rows = []
+    recs = {str(x.get("model")): x for x in rows if isinstance(x, dict) and x.get("model")}
+    out = []
+    for mid in ids:
+        rec = recs.get(mid) or {}
+        status = str(rec.get("status") or "")
+        if status in ("exhausted", "pending_auth"):
+            continue
+        pct = rec.get("percent")
+        try:
+            used = float(pct)
+        except (TypeError, ValueError):
+            used = 0.0 if status == "authorized" else None
+        if used is None:
+            continue
+        remain = 100.0 - max(0.0, min(100.0, used))
+        if remain > 0:
+            out.append((mid, round(remain, 2)))
+    out.sort(key=lambda x: (-x[1], x[0]))
+    return out
+
+
 def cleanup(client, conv_id, ok):
+    """会话收尾：成功 stop、失败 delete。已完成会话服务端可能直接 404（视为已结束）。"""
     if not conv_id:
         return
     action = "stop" if ok else "delete"
     st, _ = call(client, "POST",
                  "/console/webchat/conversations/%s/%s" % (urllib.parse.quote(conv_id, safe=""), action),
                  {})
-    print("[activity] 会话收尾 %s -> HTTP %s" % (action, st))
+    if st == 404:
+        print("[activity] 会话 %s 已结束（%s 返回 404，无需处理）" % (conv_id[:8], action))
+    else:
+        print("[activity] 会话收尾 %s -> HTTP %s" % (action, st))
 
 
 def prune_active(client):
     st, raw = call(client, "GET", "/console/webchat/conversations?page=1&pageSize=50")
     if not (200 <= st < 300):
-        return
+        return 0
     try:
         rows = ((json.loads(raw).get("data") or {}).get("conversations") or [])
     except Exception:
-        return
+        return 0
     active = [x for x in rows if str(x.get("status") or "").lower() in ("working", "creating", "pending")]
     active.sort(key=lambda x: str(x.get("createdAt") or ""))
     n = max(0, len(active) - 8)
     for x in active[:n]:
+        conv_id = str(x.get("conversationId") or x.get("id") or "")
+        if not conv_id:
+            continue
         call(client, "POST",
-             "/console/webchat/conversations/%s/stop" % urllib.parse.quote(str(x.get("id")), safe=""), {})
+             "/console/webchat/conversations/%s/stop" % urllib.parse.quote(conv_id, safe=""), {})
     print("[activity] 清理旧活跃会话 %d 条（共 %d）" % (n, len(active)))
+    return n
 
 
 def send_one(client, model):
+    """发一条真实短对话。返回 'ok' / 'risk' / 'fail'。"""
     st, raw = call(client, "POST", "/console/webchat/conversations",
                    {"name": "activity-" + uuid.uuid4().hex[:8]})
     if not (200 <= st < 300):
         print("[activity] 建会话失败 HTTP %s %s" % (st, raw[:200]))
-        if st == 429 or "10105" in raw:
+        if "10105" in raw or st == 429:
             prune_active(client)
-        return False
+        return "risk" if is_risk(raw) else "fail"
     try:
         conv_id = ((json.loads(raw).get("data") or {}).get("conversationId") or "")
     except Exception:
         conv_id = ""
     if not conv_id:
         print("[activity] 建会话未返回 conversationId: %s" % raw[:200])
-        return False
+        return "fail"
     payload = {"messages": [{"role": "user", "content": PROMPT}], "model": model,
                "stream": True, "conversationId": conv_id, "max_tokens": 64}
     st, raw = call(client, "POST", "/console/chat/completions", payload, stream=True, timeout=90)
@@ -143,7 +203,10 @@ def send_one(client, model):
     ok = bool(reply.strip())
     print("[activity] 模型 %s 回复 %d 字" % (model, len(reply.strip())))
     cleanup(client, conv_id, ok)
-    return ok
+    if is_risk(raw):
+        print("[activity] 响应命中风控标记，停止（不重试）")
+        return "risk"
+    return "ok" if ok else "fail"
 
 
 def main():
@@ -162,11 +225,19 @@ def main():
         print("[activity] 今日已点亮，跳过对话")
         return 0
 
-    for model in MODELS:
-        if send_one(client, model):
-            break
-    else:
-        print("[activity] 所有模型都没发出成功回复，请查看日志")
+    models = free_models(client)
+    print("[activity] 限免可用模型：%s" % (", ".join("%s(%s%%)" % (m, r) for m, r in models) or "无"))
+    if not models:
+        print("[activity] 没有可用的限免模型额度，跳过（不发付费对话）")
+        return 1
+
+    model = models[0][0]
+    result = send_one(client, model)
+    if result == "risk":
+        print("[activity] 命中风控/账号受限，立即结束本轮")
+        return 1
+    if result != "ok":
+        print("[activity] 对话未成功（不自动换模型重试，避免叠加风控）")
         return 1
 
     time.sleep(4)
