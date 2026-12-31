@@ -1008,6 +1008,9 @@ function streakFacts(payload, { withToday = false } = {}) {
 __name(streakFacts, "streakFacts");
 function judgeStatus(result) {
   if (isAuthFail(result)) return { verdict: "login_required", message: `\u7B7E\u5230\u72B6\u6001\u88AB\u62D2\uFF08HTTP ${result.status}\uFF09` };
+  // 2026-12-31 起官方下线 checkin-activity-status（404）；直接尝试 daily-checkin，
+  // 已签到时领取接口返回 code=10001，由 judgeClaim 统一判成 already
+  if (result.status === 404) return { verdict: "claimable", statusUnavailable: true };
   if (result.status >= 400) return { verdict: "error", message: `\u7B7E\u5230\u72B6\u6001\u67E5\u8BE2\u5931\u8D25\uFF1AHTTP ${result.status}` };
   if (dig(result.payload, "active") === false) {
     const name = dig(result.payload, "activity_name");
@@ -1127,10 +1130,11 @@ var workbuddy_default = {
         }
         const verdict = judgeClaim(await submitCheckin(ctx));
         if (verdict.status !== "claimed") return { ...verdict, cred: ctx.rotated };
-        const after = await readStatus2(ctx);
+        const streak = await readStreak(ctx);
+        const days = num(dig(dig(streak.payload, "streak"), "days"));
         return {
           status: "claimed",
-          message: [`\u7B7E\u5230 +${verdict.credits}`, ...streakFacts(after.payload)].join("\uFF0C"),
+          message: [`\u7B7E\u5230 +${verdict.credits}`, ...(days !== null ? [`\u8FDE\u7EED ${days} \u5929`] : [])].join("\uFF0C"),
           credits: verdict.credits,
           cred: ctx.rotated
         };
@@ -1396,7 +1400,13 @@ var workbuddy_default = {
   async validate(ctx) {
     const guarded = await guard(ctx);
     if (guarded) return { status: guarded.status, message: guarded.message };
-    const judged = judgeStatus(await readStatus2(ctx));
+    const st = await readStatus2(ctx);
+    if (st.status === 404) {
+      const streak = await readStreak(ctx);
+      const days = num(dig(dig(streak.payload, "streak"), "days"));
+      return { status: "ok", message: `\u767B\u5F55\u6001\u6709\u6548\uFF0C\u5F53\u524D\u8FDE\u7EED ${days ?? "?"} \u5929\uFF08\u72B6\u6001\u63A5\u53E3\u5DF2\u4E0B\u7EBF\uFF0C\u7B7E\u5230\u7ED3\u679C\u4EE5\u9886\u53D6\u63A5\u53E3\u4E3A\u51C6\uFF09` };
+    }
+    const judged = judgeStatus(st);
     if (judged.verdict === "claimable") return { status: "ok", message: "\u767B\u5F55\u6001\u6709\u6548\uFF0C\u4ECA\u65E5\u5C1A\u672A\u7B7E\u5230" };
     return { status: judged.verdict === "already" ? "ok" : judged.verdict, message: judged.message };
   }
