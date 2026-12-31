@@ -26,6 +26,10 @@ jobs:
               o = json.loads(raw); token = (o.get('accessToken') or o.get('token') or '').strip()
           else: token = raw.strip()
           H = {'Authorization': 'Bearer ' + token, 'X-User-Id': uid, 'X-Product': 'SaaS', 'User-Agent': 'WorkBuddy', 'Accept': 'application/json'}
+          print('REC keys:', list(rec.keys()), 'cred keys:', list(cred.keys()))
+          for k in rec:
+              if k != 'cred':
+                  print('  rec[%s]=' % k, json.dumps(rec[k], ensure_ascii=False)[:600])
           def call(method, url, body=None):
               h = dict(H); data = None
               if body is not None:
@@ -38,15 +42,16 @@ jobs:
                   return e.code, e.read().decode('utf-8', 'ignore')
               except Exception as e:
                   return 'ERR', str(e)[:200]
-          print('KV keys:', [k['name'] for k in keys[:5]], 'uid:', uid)
-          for name, method, url, body in [
-              ('streak-cn', 'GET', 'https://copilot.tencent.com/v2/activity/growth/streak', None),
-              ('checkin-status', 'GET', 'https://copilot.tencent.com/v2/billing/meter/checkin-activity-status', None),
-              ('tasks', 'GET', 'https://copilot.tencent.com/v2/activity/growth/tasks', None),
-              ('quota', 'GET', 'https://copilot.tencent.com/v2/activity/growth/buddy/quota', None),
-              ('streak-www', 'GET', 'https://www.workbuddy.cn/v2/activity/growth/streak', None),
-          ]:
-              st, t = call(method, url, body)
+          paths = [
+              ('www v2 status', 'https://www.workbuddy.cn/v2/billing/meter/checkin-activity-status'),
+              ('cn no-v2 status', 'https://copilot.tencent.com/billing/meter/checkin-activity-status'),
+              ('www no-v2 status', 'https://www.workbuddy.cn/billing/meter/checkin-activity-status'),
+              ('cn growth checkin-status', 'https://copilot.tencent.com/v2/activity/growth/checkin-status'),
+              ('cn growth streak?days', 'https://copilot.tencent.com/v2/activity/growth/streak?include_days=1'),
+              ('cn growth lottery chances', 'https://copilot.tencent.com/v2/activity/growth/lottery/chances'),
+          ]
+          for name, url in paths:
+              st, t = call('GET', url)
               print('===', name, st, len(t))
-              print(t[:4000])
+              print(t[:1200])
           PY
