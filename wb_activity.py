@@ -3,10 +3,11 @@
 
 每天凌晨（北京时间 03:30）检查成长中心活跃地图：
   - 今日活跃分 > 2 → 已点亮，直接跳过
-  - 否则查询限免模型剩余额度，只挑「免费且还有次数」的模型，走
-    www.workbuddy.cn 的 /console/webchat/conversations 真会话发一条极短对话，
-    结束即 stop（失败 delete），再回读热力图确认
-  - 只发一条、只试一个模型；遇到 11140（账号受限）立即停止，不重试
+  - 否则读取模型目录：优先用还有免费额度的限免模型；免费额度用尽时按 credits 倍率
+    （模型卡片上的 x0.xx）从低到高选付费模型，走 www.workbuddy.cn 的
+    /console/webchat/conversations 真会话发一条极短对话，结束即 stop（失败 delete），
+    再回读热力图确认
+  - 最多试 2 个模型；遇到 11140（账号受限）立即停止，不重试
 凭据来自 Secret `WB_CRED`，401/403 由 wb_common 自动续期并写回。
 """
 
@@ -26,7 +27,7 @@ PROMPT = "你好，请只用一句话回答我。"
 FREE_MODELS_PATH = "/v2/enterprises/personal/models"
 RATE_LIMIT_PATH = "/v2/chat/rate-limit/progress"
 # 限免额度用完/查不到时兜底用这些模型发一条（单条消耗极小，不为省这点而放弃点亮）
-FALLBACK_MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "glm-5.2", "deepseek-v4-flash"]
+FALLBACK_MODELS = ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-v4-flash", "glm-5.2"]
 MAX_MODEL_TRIES = 2
 RISK_MARKERS = ("11140", "账号受限", "unapproved channel", "illegal api invocation")
 
@@ -80,54 +81,89 @@ def streak_days(client):
         return None
 
 
-def free_models(client):
-    """限免模型排序：返回 [(model_id, remain_percent)]，只含仍有免费额度的模型。
-
-    目录里的 freeId 才是免费额度对应的模型；progress 的 percent 是已用百分比。
-    status=exhausted / pending_auth 或 percent>=100 的不返回；
-    没有任何额度记录（status 未知）的模型也不返回，避免打到付费模型扣积分。
-    """
-    st, raw = call(client, "GET", FREE_MODELS_PATH)
-    if not (200 <= st < 300):
-        print("[activity] 读取模型目录失败 HTTP %s %s" % (st, raw[:160]))
-        return []
+def parse_credits(value):
+    """解析目录里的 credits 倍率：'x0.03 credits' / 'x0.00' → 0.03 / 0.0。"""
+    s = str(value or "").strip().lower()
+    if not s.startswith("x"):
+        return None
+    head = s[1:].split(" ")[0]
     try:
+        return float(head)
+    except ValueError:
+        return None
+
+
+def model_catalog(client):
+    """一次读取模型目录与限免进度。
+
+    返回 (free, credits, pairs)：
+      free    = [(freeId, remain_percent)] 仍有免费额度的限免模型（按倍率、剩余排序）
+      credits = {model_id: 倍率}（目录里的 credits 字段，即模型卡片上的 x0.xx）
+      pairs   = [(freeId, paidId, 限免倍率, 付费倍率)] 限免与同类付费模型对应关系
+    """
+    free, credits, pairs = [], {}, []
+    try:
+        st, raw = call(client, "GET", FREE_MODELS_PATH)
+        if not (200 <= st < 300):
+            print("[activity] 读取模型目录失败 HTTP %s %s" % (st, raw[:160]))
+            return free, credits, pairs
         data = json.loads(raw).get("data") or {}
+        for m in data.get("models") or []:
+            if isinstance(m, dict) and m.get("id"):
+                c = parse_credits(m.get("credits"))
+                if c is not None:
+                    credits[str(m["id"])] = c
         pfc = data.get("productFeaturesConfig") or {}
         cap = pfc.get("ModelRateLimitCap") or pfc.get("modelRateLimitCap") or {}
-        ids = [str(x.get("freeId")) for x in (cap.get("lines") or [])
-               if isinstance(x, dict) and x.get("freeId")]
-    except Exception:
-        ids = []
-    if not ids:
-        return []
-    st, raw = call(client, "POST", RATE_LIMIT_PATH, {"models": ids})
-    if not (200 <= st < 300):
-        print("[activity] 读取限免额度失败 HTTP %s %s" % (st, raw[:160]))
-        return []
-    try:
+        lines = [x for x in (cap.get("lines") or [])
+                 if isinstance(x, dict) and x.get("freeId")]
+        ids = [str(x["freeId"]) for x in lines]
+        for x in lines:
+            fid = str(x["freeId"])
+            pid = str(x.get("paidId") or "")
+            pairs.append((fid, pid, credits.get(fid), credits.get(pid)))
+        if not ids:
+            return free, credits, pairs
+        st, raw = call(client, "POST", RATE_LIMIT_PATH, {"models": ids})
+        if not (200 <= st < 300):
+            print("[activity] 读取限免额度失败 HTTP %s %s" % (st, raw[:160]))
+            return free, credits, pairs
         rows = (json.loads(raw).get("data") or {}).get("models") or []
-    except Exception:
-        rows = []
-    recs = {str(x.get("model")): x for x in rows if isinstance(x, dict) and x.get("model")}
-    out = []
-    for mid in ids:
-        rec = recs.get(mid) or {}
-        status = str(rec.get("status") or "")
-        if status in ("exhausted", "pending_auth"):
-            continue
-        pct = rec.get("percent")
-        try:
-            used = float(pct)
-        except (TypeError, ValueError):
-            used = 0.0 if status == "authorized" else None
-        if used is None:
-            continue
-        remain = 100.0 - max(0.0, min(100.0, used))
-        if remain > 0:
-            out.append((mid, round(remain, 2)))
-    out.sort(key=lambda x: (-x[1], x[0]))
-    return out
+        recs = {str(x.get("model")): x for x in rows
+                if isinstance(x, dict) and x.get("model")}
+        for mid in ids:
+            rec = recs.get(mid) or {}
+            status = str(rec.get("status") or "")
+            if status in ("exhausted", "pending_auth"):
+                continue
+            pct = rec.get("percent")
+            try:
+                used = float(pct)
+            except (TypeError, ValueError):
+                used = 0.0 if status == "authorized" else None
+            if used is None:
+                continue
+            remain = 100.0 - max(0.0, min(100.0, used))
+            if remain > 0:
+                free.append((mid, round(remain, 2)))
+        free.sort(key=lambda x: (credits.get(x[0], 9.9), -x[1]))
+    except Exception as exc:
+        print("[activity] 解析模型目录失败：%s" % str(exc)[:160])
+    return free, credits, pairs
+
+
+def candidate_models(free, credits, pairs):
+    """候选模型顺序：余量中的限免模型 → 同类付费模型按倍率升序 → 写死的兜底；最多取 MAX_MODEL_TRIES 个。"""
+    candidates = [m for m, _ in free]
+    paid = sorted([(p, credits.get(p, 9.9)) for _, p, _, _ in pairs if p],
+                  key=lambda x: (x[1], x[0]))
+    for p, _ in paid:
+        if p not in candidates:
+            candidates.append(p)
+    for m in FALLBACK_MODELS:
+        if m not in candidates:
+            candidates.append(m)
+    return candidates[:MAX_MODEL_TRIES]
 
 
 def cleanup(client, conv_id, ok):
@@ -228,16 +264,14 @@ def main():
         print("[activity] 今日已点亮，跳过对话")
         return 0
 
-    models = free_models(client)
-    print("[activity] 限免可用模型：%s" % (", ".join("%s(%s%%)" % (m, r) for m, r in models) or "无"))
-    # 先排有免费额度的，再补兜底模型；哪怕免费额度用尽也只是发一条，消耗极小
-    candidates = [m for m, _ in models]
-    for m in FALLBACK_MODELS:
-        if m not in candidates:
-            candidates.append(m)
-    candidates = candidates[:MAX_MODEL_TRIES]
-    if not models:
-        print("[activity] 限免额度暂时用尽/查不到，改用备用模型发一条（消耗极小）")
+    free, credits, pairs = model_catalog(client)
+    print("[activity] 限免可用：%s" % (", ".join(
+        "%s 剩%s%%(x%.2f)" % (m, r, credits.get(m, 0.0)) for m, r in free) or "无"))
+    candidates = candidate_models(free, credits, pairs)
+    print("[activity] 候选模型（按倍率从低到高）：%s" % ", ".join(
+        "%s(x%s)" % (m, ("%.2f" % credits[m]) if m in credits else "?") for m in candidates))
+    if not free:
+        print("[activity] 限免额度暂时用尽/查不到，直接用低倍率模型发一条（消耗极小）")
 
     result = ""
     for model in candidates:
