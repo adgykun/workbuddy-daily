@@ -40,6 +40,9 @@ RISK_MARKERS = ("11140", "账号受限", "unapproved channel", "illegal api invo
 POLL_ATTEMPTS = 16
 POLL_INTERVAL = 30
 
+# WB_ACTIVITY_FORCE=1 时忽略“今日已点亮跳过”，强制发一条短对话用于人工验证活跃分是否增长。
+FORCE = (os.environ.get("WB_ACTIVITY_FORCE") or "").strip().lower() in ("1", "true", "yes", "on")
+
 
 def call(client, method, path, body=UNSET, stream=False, timeout=45):
     headers = {
@@ -335,11 +338,13 @@ def run_once(trace):
     days = streak_days(client)
     trace["streakDays"] = days
     print("[activity] 今日活跃分 %s，活跃连登 %s 天" % (score, days))
-    if score > 2:
+    if score > 2 and not FORCE:
         trace["status"] = "skip"
         trace["note"] = "运行前今日已点亮（可能已手动使用），跳过对话"
         print("[activity] 今日已点亮，跳过对话")
         return 0
+    if score > 2:
+        print("[activity] FORCE：今日已点亮（%s 分），仍强制发送一条短对话" % score)
 
     free, credits, pairs = model_catalog(client)
     print("[activity] 限免可用：%s" % (", ".join(
@@ -377,12 +382,25 @@ def run_once(trace):
     for attempt in range(POLL_ATTEMPTS):
         time.sleep(POLL_INTERVAL if attempt else 15)
         st, score2, _ = heat_score(client)
-        if score2 is not None and score2 > 2:
+        if FORCE:
+            if score2 is not None and score2 > score:
+                break
+        elif score2 is not None and score2 > 2:
             break
     days2 = streak_days(client)
     trace["scoreAfter"] = score2
     trace["streakDays"] = days2 if days2 is not None else trace.get("streakDays")
     print("[activity] 点亮后活跃分 %s，活跃连登 %s 天" % (score2, days2))
+    if FORCE:
+        if score2 is not None and score2 > score:
+            trace["status"] = "lit"
+            trace["note"] = "FORCE 短对话后活跃分 %s → %s（增长）" % (score, score2)
+            print("[activity] FORCE OK: 强制短对话后活跃分 %s → %s" % (score, score2))
+            return 0
+        trace["status"] = "unconfirmed"
+        trace["note"] = "FORCE 短对话后 8 分钟内活跃分未变化（%s → %s）" % (score, score2)
+        print("[activity] FORCE：短对话后 8 分钟内活跃分未变化（%s → %s）" % (score, score2))
+        return 0
     if score2 is not None and score2 > 2:
         trace["status"] = "lit"
         trace["note"] = "自动发送短对话点亮成功"

@@ -11,6 +11,11 @@ on:
   schedule:
     - cron: '20 16 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: '强制发送一条短对话（忽略今日已点亮，用于验证活跃分是否增长）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +47,7 @@ jobs:
           WB_CRED: ${{ secrets.WB_CRED }}
           WB_ADMIN_TOKEN: ${{ secrets.WB_ADMIN_TOKEN }}
           CREDITS_DASHBOARD_TOKEN: ${{ secrets.CREDITS_DASHBOARD_TOKEN }}
+          WB_ACTIVITY_FORCE: ${{ inputs.force }}
         run: python3 wb_activity.py
 
       - name: 失败通知
