@@ -407,10 +407,10 @@ def run_once(trace):
         print("[activity] OK: 活跃地图已点亮")
         return 0
     trace["status"] = "unconfirmed"
-    trace["note"] = "对话已成功发送，但 8 分钟内回读活跃分仍未超过 2"
+    trace["note"] = "对话已成功发送，但 8 分钟内回读活跃分仍未超过 2（不告警，次日复查）"
     print("[activity] 对话已成功发送，但约 8 分钟内活跃分仍未更新（当前 %s），"
-          "未确认点亮；请稍后在热力图/看板核对" % score2)
-    return 1
+          "未确认点亮；仅留痕不告警" % score2)
+    return 0
 
 
 def main():

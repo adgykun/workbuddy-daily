@@ -1,15 +1,17 @@
 name: WorkBuddy 活跃地图点亮
 
-# 每天凌晨（北京时间 00:20）检查成长中心活跃地图：
+# 每天上午（北京时间 09:05）检查成长中心活跃地图：
 #   今日活跃分 > 2 说明已经点亮，直接跳过；
 #   否则用官方网页会话发一条极短的免费模型对话，再回读热力图确认。
 # 采用 www.workbuddy.cn 的 /console/webchat/conversations 真会话链路，
 # 对话结束即 stop（失败 delete），避免占用账号活跃会话名额。
 # 凭据来自 Secret WB_CRED；accessToken 过期时自动续期并写回 WB_CRED。
 # 每次运行结果会用 CREDITS_DASHBOARD_TOKEN 追加写入看板 data.json 的 wbActivity 留痕。
+# 2027-01-01：实测凌晨 00:25/05:57 发的对话不计入活跃分，白天 09:00 发的对话 +2 分
+# （12→14），故将定时从 00:20 挪到 09:05，并把“未确认”改为不告警（留痕 pending）。
 on:
   schedule:
-    - cron: '20 16 * * *'
+    - cron: '5 1 * * *'
   workflow_dispatch:
     inputs:
       force:
