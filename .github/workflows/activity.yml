@@ -18,6 +18,10 @@ on:
         description: '强制发送一条短对话（忽略今日已点亮，用于验证活跃分是否增长）'
         type: boolean
         default: false
+      recheck:
+        description: '复查模式：不发对话，把今日“待确认”留痕改为点亮成功（若已点亮）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,6 +54,7 @@ jobs:
           WB_ADMIN_TOKEN: ${{ secrets.WB_ADMIN_TOKEN }}
           CREDITS_DASHBOARD_TOKEN: ${{ secrets.CREDITS_DASHBOARD_TOKEN }}
           WB_ACTIVITY_FORCE: ${{ inputs.force }}
+          WB_ACTIVITY_RECHECK: ${{ inputs.recheck }}
         run: python3 wb_activity.py
 
       - name: 失败通知

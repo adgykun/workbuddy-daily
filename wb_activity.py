@@ -43,6 +43,12 @@ POLL_INTERVAL = 30
 # WB_ACTIVITY_FORCE=1 时忽略“今日已点亮跳过”，强制发一条短对话用于人工验证活跃分是否增长。
 FORCE = (os.environ.get("WB_ACTIVITY_FORCE") or "").strip().lower() in ("1", "true", "yes", "on")
 
+# WB_ACTIVITY_RECHECK=1：复查模式——不发对话，若今日活跃分已点亮且看板最近一条
+# 是今天的 unconfirmed，就把它改成 lit（延迟确认），不再新增留痕。
+RECHECK = (os.environ.get("WB_ACTIVITY_RECHECK") or "").strip().lower() in ("1", "true", "yes", "on")
+# 对话发出 8 分钟未确认时，再等这么久做一次延迟复查（活跃分入账可能远慢于 8 分钟）
+LATE_RECHECK_WAIT_SEC = 25 * 60
+
 
 def call(client, method, path, body=UNSET, stream=False, timeout=45):
     headers = {
@@ -264,6 +270,74 @@ def now_bj():
     return datetime.now(timezone(timedelta(hours=8)))
 
 
+def recheck_today_unconfirmed(client, score):
+    """复查模式：把看板里今天那条 unconfirmed 留痕改成 lit（延迟确认）。
+
+    返回 True 表示已改写；False 表示没有可改写的条目或未点亮。
+    """
+    if score is None or score <= 2:
+        print("[activity] 复查：当前活跃分 %s，尚未点亮，无需改写留痕" % score)
+        return False
+    token = (os.environ.get("CREDITS_DASHBOARD_TOKEN") or "").strip()
+    if not token:
+        print("[activity] 未配置 CREDITS_DASHBOARD_TOKEN，无法复查留痕")
+        return False
+    repo = os.environ.get("CREDITS_DASHBOARD_REPO", "adgykun/credits-dashboard")
+    url = "https://api.github.com/repos/%s/contents/data.json" % repo
+    hdr = {
+        "Authorization": "Bearer " + token,
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "workbuddy-activity",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    today = now_bj().strftime("%Y-%m-%d")
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url + "?ref=main", headers=hdr)
+            with urllib.request.urlopen(req, timeout=25) as r:
+                obj = json.loads(r.read().decode("utf-8"))
+            data = json.loads(base64.b64decode(obj["content"]).decode("utf-8"))
+            rows = data.get("wbActivity") or []
+            hit = None
+            for row in rows:
+                if row.get("date") == today and row.get("status") == "unconfirmed":
+                    hit = row
+                    break
+            if hit is None:
+                print("[activity] 复查：今天没有 unconfirmed 留痕，无需改写")
+                return False
+            hit["status"] = "lit"
+            hit["scoreAfter"] = score
+            hit["note"] = "延迟复查确认：对话后活跃分延迟入账，当前 %s 分，点亮成功" % score
+            data["wbActivityAt"] = now_bj().isoformat(timespec="seconds")
+            body = json.dumps({
+                "message": "chore: activity recheck confirms lit (%s)" % today,
+                "content": base64.b64encode(
+                    json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+                ).decode("ascii"),
+                "sha": obj["sha"],
+                "branch": "main",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                url, data=body, method="PUT",
+                headers={**hdr, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=25) as r:
+                r.read()
+            print("[activity] 复查完成：今日 unconfirmed 已改写为 lit（当前 %s 分）" % score)
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code in (409, 422, 502) and attempt < 3:
+                time.sleep(2 * (attempt + 1))
+                continue
+            print("[activity] 复查改写失败：HTTP %s" % e.code)
+            return False
+        except Exception as exc:  # noqa: BLE001
+            print("[activity] 复查改写异常：%s" % str(exc)[:120])
+            return False
+    return False
+
+
 def record_trace(trace):
     """把本次运行留痕追加到看板 data.json 的 wbActivity（最新在前，最多 30 条）。"""
     token = (os.environ.get("CREDITS_DASHBOARD_TOKEN") or "").strip()
@@ -406,11 +480,33 @@ def run_once(trace):
         trace["note"] = "自动发送短对话点亮成功"
         print("[activity] OK: 活跃地图已点亮")
         return 0
+    # 8 分钟未确认：活跃分可能延迟入账。原地再等 25 分钟复查一次，
+    # 若点亮成功则直接记 lit，不再留下“待确认”的悬案。
+    print("[activity] 8 分钟未确认，原地等待 %d 分钟后复查一次……" % (LATE_RECHECK_WAIT_SEC // 60))
+    time.sleep(LATE_RECHECK_WAIT_SEC)
+    st3, score3, _ = heat_score(client)
+    trace["scoreAfter"] = score3
+    days3 = streak_days(client)
+    trace["streakDays"] = days3 if days3 is not None else trace.get("streakDays")
+    if st3 == "ok" and score3 is not None and score3 > 2:
+        trace["status"] = "lit"
+        trace["note"] = "延迟确认：对话后活跃分延迟入账（8 分钟时 %s → 复查 %s 分）" % (score2, score3)
+        print("[activity] 延迟复查 OK：活跃分 %s → %s，点亮成功" % (score2, score3))
+        return 0
     trace["status"] = "unconfirmed"
-    trace["note"] = "对话已成功发送，但 8 分钟内回读活跃分仍未超过 2（不告警，次日复查）"
-    print("[activity] 对话已成功发送，但约 8 分钟内活跃分仍未更新（当前 %s），"
-          "未确认点亮；仅留痕不告警" % score2)
+    trace["note"] = ("对话已成功发送，但 8 分钟与 %d 分钟复查时活跃分仍未超过 2（当前 %s）；"
+                     "不告警，留痕待人工核对" % (LATE_RECHECK_WAIT_SEC // 60, score3))
+    print("[activity] 延迟复查仍未点亮（当前 %s），留痕 unconfirmed 不告警" % score3)
     return 0
+
+
+def run_recheck(client):
+    """复查模式入口：改写今日 unconfirmed 留痕，返回退出码。不新增留痕。"""
+    st, score, _ = heat_score(client)
+    print("[activity] 复查模式：当前活跃分 %s（HTTP %s）" % (score, st))
+    if st != "ok":
+        return 1
+    return 0 if recheck_today_unconfirmed(client, score) else 0
 
 
 def main():
@@ -430,6 +526,21 @@ def main():
     rid = os.environ.get("GITHUB_RUN_ID") or ""
     if repo and rid:
         trace["run"] = "https://github.com/%s/actions/runs/%s" % (repo, rid)
+    if RECHECK:
+        try:
+            cred = ensure_cred() if "ensure_cred" in globals() else None
+            client = WBClient(cred=cred, base=BASE) if cred is not None else None
+        except Exception as exc:  # noqa: BLE001
+            client = None
+            print("[activity] 复查模式初始化失败：%s" % str(exc)[:120])
+        if client is None:
+            print("[activity] 复查模式需要可用的凭据，未能构建 client")
+            return 1
+        try:
+            return run_recheck(client)
+        except Exception as exc:  # noqa: BLE001
+            print("[activity] 复查异常：%s" % str(exc)[:160])
+            return 1
     try:
         code = run_once(trace)
     except WBAuthError as exc:
