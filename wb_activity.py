@@ -501,12 +501,14 @@ def run_once(trace):
 
 
 def run_recheck(client):
-    """复查模式入口：改写今日 unconfirmed 留痕，返回退出码。不新增留痕。"""
+    """复查模式入口：改写今日 unconfirmed 留痕。不新增留痕，也不触发告警。"""
     st, score, _ = heat_score(client)
     print("[activity] 复查模式：当前活跃分 %s（HTTP %s）" % (score, st))
-    if st != "ok":
-        return 1
-    return 0 if recheck_today_unconfirmed(client, score) else 0
+    if score is None:
+        print("[activity] 复查：读取活跃分失败（HTTP %s），留痕保持原样" % st)
+        return 0
+    recheck_today_unconfirmed(client, score)
+    return 0
 
 
 def main():
